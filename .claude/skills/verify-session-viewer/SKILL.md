@@ -70,7 +70,7 @@ Stable handles in the page (from `skills/claude-code-session-viewer/scripts/ccsv
 
 - Toolbar buttons: `#btn-toc`, `#btn-expand`, `#btn-collapse`, `#btn-tools`, `#btn-thinking`, `#btn-system`, `#btn-copy`, `#btn-download`. Toggle buttons carry `aria-pressed` (`"true"` = shown).
 - Body classes set by the toggles: `hide-tools`, `hide-thinking`, `hide-system`, `toc-off` (wide), `toc-open` (narrow).
-- Messages: `article.msg` with `.msg.user` / `.msg.assistant`, `id` used by TOC links, `.msg.long` and `.msg.collapsed`; fold button `.fold-btn` (`aria-expanded`), summary `.msg-summary`.
+- Messages: `article.msg` with `.msg.user` / `.msg.assistant` (inside a subagent thread `.msg.request` for the calling agent and `.msg.assistant.subagent`), `id` used by TOC links, `.msg.long` and `.msg.collapsed`; fold button `.fold-btn` (`aria-expanded`), summary `.msg-summary`.
 - Tool calls `details.tool` (`.tool-name`, `.tool-title`), subagent thread `.subagent` / `.subthread`, thinking `.thinking`, system rows `.sys`.
 - TOC `nav.toc a` (the one in view gets `.active`), session facts `.facts`, toast `#toast`.
 - Data block `script#ccsv-data` (JSON with `filename` and the UI messages).
