@@ -242,7 +242,6 @@ class Builder:
         self.current = None       # Claude bubble being assembled
         self.mode_state = {}
         self.seen_tasks = set()
-        self.include_subagents = include_subagents
         self.depth = depth
         self.subagents = self._index_subagents() if include_subagents and depth < SUBAGENT_MAX_DEPTH else {}
         self.meta = {"title": None, "custom_title": None, "cwd": None, "branch": None, "version": None,
@@ -280,7 +279,7 @@ class Builder:
 
     def _attach_subagent(self, part, bubble):
         jsonl, _ = part["subagent"]
-        sub = Builder(jsonl, include_subagents=True, depth=self.depth + 1)
+        sub = Builder(jsonl, depth=self.depth + 1)
         part["sub_items"] = sub.build()
         total = sub.total_usage()
         part["sub_usage"] = total
