@@ -16,6 +16,7 @@ import datetime as dt
 import hashlib
 import json
 import re
+from collections import namedtuple
 from pathlib import Path
 
 from .i18n import SUPPORTED_LANGS, get_lang, t
@@ -249,7 +250,7 @@ def fold_block(label, inner_html, open_=False, cls=""):
         esc(cls), " open" if open_ else "", esc(label), inner_html)
 
 
-def render_tool(part, depth):
+def render_tool(part, voices):
     name = part["name"]
     title = tool_title(name, part["input"])
     status = ""
@@ -267,8 +268,9 @@ def render_tool(part, depth):
         _, meta = part["subagent"]
         sub_items = part["sub_items"]
         n_msgs = sum(1 for it in sub_items if it["kind"] in ("user", "assistant"))
-        inner = "".join(render_item(it, idx, depth=depth + 1) for idx, it in enumerate(sub_items))
         agent_type = meta.get("agentType", "agent")
+        sub_voices = subagent_voices(voices["assistant"].who, agent_type)
+        inner = "".join(render_item(it, idx, sub_voices) for idx, it in enumerate(sub_items))
         if has_usage(part.get("sub_usage")):
             label = t("subagent_thread_usage", type=agent_type, n=n_msgs, usage=fmt_usage(part["sub_usage"]))
         else:
@@ -316,17 +318,29 @@ def is_long(item):
     return len(texts) > LONG_CHARS or texts.count("\n") > LONG_LINES or tools >= LONG_TOOLS
 
 
-def render_item(item, idx, depth=0):
+Voice = namedtuple("Voice", "who cls")
+
+
+def main_voices():
+    return {"user": Voice(t("you"), "user"), "assistant": Voice("Claude", "assistant")}
+
+
+def subagent_voices(caller, agent_type):
+    return {"user": Voice(t("request_from", who=caller), "request"),
+            "assistant": Voice(t("subagent_who", type=agent_type), "assistant subagent")}
+
+
+def render_item(item, idx, voices, anchor=False):
     """HTML for one item. An item that cannot be rendered becomes a warning row instead of breaking the page."""
     try:
-        return _render_item(item, idx, depth)
+        return _render_item(item, idx, voices, anchor)
     except Exception as e:  # noqa: BLE001 - the transcript is untrusted; keep the rest of the page
         warning = {"kind": "system", "ts": item.get("ts"), "label": t("record_error", error=type(e).__name__),
                    "body": None, "body_is_html": False, "level": "warn", "fold": False}
-        return _render_item(warning, idx, depth)
+        return _render_item(warning, idx, voices, anchor)
 
 
-def _render_item(item, idx, depth=0):
+def _render_item(item, idx, voices, anchor):
     kind = item["kind"]
     ts = fmt_ts(item["ts"])
     if kind == "system":
@@ -341,11 +355,11 @@ def _render_item(item, idx, depth=0):
             inner = '<span class="sys-label">%s</span>' % label
         return '<div class="sys lv-%s"><span class="sys-time">%s</span>%s</div>' % (esc(item["level"]), esc(ts), inner)
 
-    anchor = ' id="m%d"' % idx if depth == 0 else ""
+    anchor = ' id="m%d"' % idx if anchor else ""
+    who, voice_cls = voices[kind]
     long_ = is_long(item)
     summary, tools = item_summary(item)
     if kind == "user":
-        who = t("you")
         meta_bits = []
         if item.get("tag"):
             meta_bits.append('<span class="badge">%s</span>' % esc(item["tag"]))
@@ -363,7 +377,6 @@ def _render_item(item, idx, depth=0):
             else:
                 content.append('<span class="chip">%s: %s</span>' % (esc(label), esc(body)))
     else:
-        who = "Claude"
         meta_bits = []
         for m in item["models"]:
             meta_bits.append('<span class="badge model">%s</span>' % esc(m))
@@ -376,22 +389,21 @@ def _render_item(item, idx, depth=0):
             elif p["type"] == "thinking":
                 content.append(fold_block(t("thinking", n=len(p["text"])), md_to_html(p["text"]), cls="thinking"))
             elif p["type"] == "tool":
-                content.append(render_tool(p, depth))
+                content.append(render_tool(p, voices))
             elif p["type"] == "event":
                 if p.get("body"):
                     content.append(fold_block(p["label"], p["body"], cls="event"))
                 else:
                     content.append('<div class="chip">%s</div>' % esc(p["label"]))
     fold_html = ""
-    cls = "msg %s" % kind
+    cls = "msg %s" % voice_cls
     if long_:
         cls += " long collapsed"
         fold_html = ('<div class="msg-summary"><span class="sum-label">%s</span>%s%s</div>' % (
             esc(t("summary_label")), esc(summary), ' <span class="sum-tools">%s</span>' % esc(tools) if tools else ""))
     toggle = ('<button class="fold-btn" type="button" aria-expanded="false">%s</button>' % esc(t("show_full"))
               if long_ else "")
-    # Only Claude's bubbles get an avatar; the user's bubbles stand on their own.
-    avatar = "" if kind == "user" else '<div class="avatar">✳</div>'
+    avatar = "" if voice_cls == "user" else '<div class="avatar">✳</div>'
     return ('<article class="%s"%s data-idx="%d">%s<div class="bubble">'
             '<header><span class="who">%s</span>%s<time>%s</time></header>%s<div class="msg-body">%s</div>%s%s'
             '</div></article>') % (
@@ -438,7 +450,8 @@ def render_page(builder, items):
         toc.append('<li class="toc-%s"><a href="#m%d"><span class="toc-who">%s</span><span class="toc-text">%s</span>'
                    '<span class="toc-time">%s</span></a></li>' % (
                        it["kind"], idx, "" if it["kind"] == "user" else "✳", esc(label), esc(fmt_ts(it["ts"]))))
-    body = "\n".join(render_item(it, idx) for idx, it in enumerate(items))
+    voices = main_voices()
+    body = "\n".join(render_item(it, idx, voices, anchor=True) for idx, it in enumerate(items))
     period = t("period", start=fmt_ts(m["start"], True), end=fmt_ts(m["end"], True)) if m["start"] else ""
     facts = [
         (t("fact_session_id"), m["session_id"]),

@@ -7,6 +7,7 @@ and undocumented, so when a Claude Code update changes it, the fix belongs here.
 import json
 import os
 import re
+import textwrap
 from pathlib import Path
 
 from .i18n import t
@@ -161,6 +162,32 @@ def tag_value(text, tag):
 
 def command_output(text):
     return tag_value(text, "local-command-stdout") or tag_value(text, "local-command-stderr")
+
+
+def origin_kind(fields, text):
+    """Claude Code omits the origin on some records (older transcripts, and a subagent's opening prompt); those
+    count as the human's, except task notifications. Text the desktop app sends for the user (its "Create PR"
+    button) has a human origin and textNotTyped."""
+    origin = fields.get("origin")
+    kind = origin.get("kind") if isinstance(origin, dict) else None
+    if not isinstance(kind, str) or not kind:
+        queued = fields.get("commandMode") == "task-notification"
+        kind = "task-notification" if queued or text.lstrip().startswith("<task-notification>") else "human"
+    return "not-typed" if kind == "human" and fields.get("textNotTyped") else kind
+
+
+COORDINATOR_PREAMBLE = "The coordinator sent a message while you were working:\n"
+
+
+def peer_message(origin, text):
+    report = origin.get("handbackReportText")
+    if isinstance(report, str) and report.strip():
+        return report
+    start = text.find("<agent-message")
+    if start >= 0:
+        text = text[text.find(">", start) + 1:].partition("</agent-message>")[0]
+    _, found, report = text.partition("The report follows:")
+    return textwrap.dedent(report if found else text).strip()
 
 
 SAFE_IMAGE_TYPES = ("image/png", "image/jpeg", "image/gif", "image/webp")
@@ -397,6 +424,8 @@ class Builder:
         texts = [b.get("text", "") for b in blocks if isinstance(b, dict) and b.get("type") == "text"]
         joined = "\n".join(texts).strip()
 
+        if self._add_by_sender(rec, joined, ts):
+            return
         if rec.get("isMeta"):
             if joined.startswith("Base directory for this skill"):
                 first = joined.split("\n", 1)[0]
@@ -416,9 +445,6 @@ class Builder:
             if out:
                 self._add_command_output(ts, out)
             return
-        if joined.startswith("<task-notification>"):
-            self._task_notification(joined, ts)
-            return
         if re.fullmatch(r"\[Request interrupted by user[^\]]*\]", joined):
             self.add_system(ts, t("interrupted"), level="warn")
             return
@@ -432,6 +458,31 @@ class Builder:
                 self.add_system(ts, label, pre(body) if body else None, body_is_html=True, fold=True)
             return
         self.add_user(ts, text, notes, attachments)
+
+    def _add_by_sender(self, fields, text, ts):
+        kind = origin_kind(fields, text)
+        if kind == "human":
+            return False
+        if kind == "peer":
+            origin = fields["origin"]
+            name = origin.get("name")
+            if origin.get("handback"):
+                label = t("subagent_report", type=name or "agent")
+            else:
+                label = t("peer_message_from", name=name) if name else t("peer_message")
+            self.add_system(ts, label, md_to_html(peer_message(origin, text)), body_is_html=True,
+                            level="task", fold=True)
+        elif kind == "coordinator" and self.depth:
+            text, notes = clean_prompt_text(text.removeprefix(COORDINATOR_PREAMBLE))
+            self.add_user(ts, text, notes, [], tag=t("sent_while_working"))
+        elif fields.get("isMeta"):
+            pass
+        elif kind == "task-notification":
+            self._task_notification(text, ts)
+        else:
+            label = t("sent_by_app") if kind == "not-typed" else t("not_from_user", kind=kind)
+            self.add_system(ts, label, md_to_html(text), body_is_html=True, level="note", fold=True)
+        return True
 
     def _task_notification(self, text, ts):
         task_id = tag_value(text, "task-id")
@@ -502,8 +553,7 @@ class Builder:
                 text = "\n".join(b.get("text", "") for b in prompt if isinstance(b, dict))
             else:
                 text = prompt or ""
-            if a.get("commandMode") == "task-notification" or text.lstrip().startswith("<task-notification>"):
-                self._task_notification(text, ts)
+            if self._add_by_sender(a, text, ts) or a.get("isMeta"):
                 return
             text, notes = clean_prompt_text(text)
             if text:

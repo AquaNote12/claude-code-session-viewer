@@ -137,7 +137,7 @@ class RenderTest(ResetLangMixin, unittest.TestCase):
             "Error details (1 line)",
             "Written content (1 line)",
             "Conversation compacted (manual, 12,345 tokens before)",
-            "Subagent conversation (Explore, 2 messages",
+            "Subagent conversation (Explore, 3 messages",
             "Total tokens (including subagents)",
             "Sent while Claude was working",
             "Loaded skill: example-skill",
@@ -157,7 +157,10 @@ class RenderTest(ResetLangMixin, unittest.TestCase):
         for expected in (
             "結果（2 行）",
             "会話を圧縮しました（手動・圧縮前 12,345 トークン）",
-            "サブエージェントのやり取り（Explore・2 件",
+            "サブエージェントのやり取り（Explore・3 件",
+            "サブエージェント（Explore）",
+            "Claude からの依頼",
+            "サブエージェント（Explore）の報告",
             "トークン合計（サブエージェントを含む）",
             "目次",
         ):
@@ -182,6 +185,137 @@ class RenderTest(ResetLangMixin, unittest.TestCase):
         self.assertEqual(builder.sub_usage, {"input": 5, "cache_create": 0, "cache_read": 200, "output": 20})
         self.assertEqual(builder.total_usage()["output"], 320)
         self.assertEqual(set(builder.usage_by_model), {"claude-opus-5-5", "claude-haiku-5-5"})
+
+
+def speaker_of(page, text):
+    start = min(i for i in (page.find("<article "), page.find('<div class="sys ')) if i >= 0)
+    before = page[start:page.index(text, start)]
+    article, row = before.rfind("<article "), before.rfind('<div class="sys ')
+    if row > article:
+        return None
+    return re.search(r'<span class="who">(.*?)</span>', before[article:]).group(1)
+
+
+class SpeakerTest(ResetLangMixin, unittest.TestCase):
+    def test_subagent_prompt_is_a_request_from_claude(self):
+        _, page = render_fixture("en")
+        self.assertEqual(speaker_of(page, "Find all Python files."), "Request from Claude")
+        self.assertEqual(speaker_of(page, "Also list the test files."), "Request from Claude")
+        self.assertNotIn("The coordinator sent a message", page)
+
+    def test_subagent_bubble_names_its_agent_type(self):
+        _, page = render_fixture("en")
+        self.assertEqual(speaker_of(page, "claude-haiku-5-5"), "Subagent (Explore)")
+        self.assertEqual(speaker_of(page, "Let me look at the directory first."), "Claude")
+
+    def test_hand_back_is_a_report_row(self):
+        _, page = render_fixture("en")
+        self.assertIn("Report from subagent (Explore)", page)
+        self.assertEqual(speaker_of(page, "<strong>app.py</strong> in the project root."), None)
+        self.assertNotIn("[Subagent hand-back]", page)
+
+    def test_harness_note_is_hidden(self):
+        _, page = render_fixture("en")
+        self.assertNotIn("answered or interrupted in a way not shown", page)
+
+    def test_human_messages_stay_the_users(self):
+        _, page = render_fixture("en")
+        self.assertEqual(speaker_of(page, "Keep the old name as an alias."), "You")
+        self.assertEqual(speaker_of(page, "Also update the README."), "You")
+
+    def test_user_record_hand_back_and_unknown_sender(self):
+        page, _ = render_records([
+            user_rec("start", origin={"kind": "human"}),
+            user_rec("Another Claude session sent a message:\n<agent-message from=\"a1\">\n[Subagent hand-back] "
+                     "The report follows:\n  WRAPPED_REPORT_MARK\n</agent-message>", isMeta=True,
+                     origin={"kind": "peer", "name": "web-fetch", "handback": True}),
+            user_rec("MYSTERY_MARK", origin={"kind": "mystery"}),
+            user_rec("HIDDEN_MARK", isMeta=True, origin={"kind": "mystery"}),
+        ])
+        self.assertIn("Report from subagent (web-fetch)", page)
+        self.assertEqual(speaker_of(page, "WRAPPED_REPORT_MARK"), None)
+        self.assertNotIn("[Subagent hand-back]", page)
+        self.assertIn("Message not typed by the user (mystery)", page)
+        self.assertEqual(speaker_of(page, "MYSTERY_MARK"), None)
+        self.assertNotIn("HIDDEN_MARK", page)
+
+    def test_meta_task_notification_is_hidden(self):
+        page, _ = render_records([
+            user_rec("start", origin={"kind": "human"}),
+            user_rec("<task-notification>\n<task-id>b1</task-id>\n<note>COPY_NOTE_MARK</note>\n</task-notification>",
+                     isMeta=True, origin={"kind": "task-notification"}),
+            user_rec("<task-notification>\n<task-id>b2</task-id>\n<status>completed</status>\n"
+                     "<summary>SHOWN_SUMMARY_MARK</summary>\n</task-notification>",
+                     origin={"kind": "task-notification"}),
+        ])
+        self.assertNotIn("COPY_NOTE_MARK", page)
+        self.assertEqual(page.count('<div class="sys lv-task"'), 1)
+        self.assertIn("SHOWN_SUMMARY_MARK", page)
+
+    def test_text_the_app_sent_is_not_the_users(self):
+        for lang, label in (("en", "Sent by the app, not typed by the user"),
+                            ("ja", "アプリが送信したメッセージ（入力されたものではない）")):
+            with self.subTest(lang=lang):
+                page, _ = render_records([
+                    user_rec("TYPED_MARK", origin={"kind": "human"}),
+                    user_rec("<create-pr-command>\n## Overview\n\nAPP_SENT_MARK\n</create-pr-command>",
+                             origin={"kind": "human"}, textNotTyped=True, hostSaysNotTyped=True,
+                             mayNotBeTyped=True),
+                ], lang=lang)
+                self.assertEqual(speaker_of(page, "APP_SENT_MARK"), None)
+                self.assertIn(label, page)
+                self.assertRegex(page, r"<h\d>Overview</h\d>")
+                self.assertEqual(page.count('<li class="toc-user">'), 1)
+                self.assertNotEqual(speaker_of(page, "TYPED_MARK"), None)
+
+    def test_peer_message_that_is_not_a_hand_back(self):
+        for lang, named, unnamed, report in (
+                ("en", "Message from another agent (other-session)", "Message from another agent",
+                 "Report from subagent (other-session)"),
+                ("ja", "別のエージェント（other-session）からのメッセージ", "別のエージェントからのメッセージ",
+                 "サブエージェント（other-session）の報告")):
+            with self.subTest(lang=lang):
+                page, _ = render_records([
+                    user_rec("start", origin={"kind": "human"}),
+                    user_rec("Another Claude session sent a message:\n<agent-message from=\"s1\">\n"
+                             "NAMED_PEER_MARK\n</agent-message>", isMeta=True,
+                             origin={"kind": "peer", "from": "s1", "name": "other-session"}),
+                    user_rec("Another Claude session sent a message:\n<agent-message from=\"s2\">\n"
+                             "UNNAMED_PEER_MARK\n</agent-message>", isMeta=True,
+                             origin={"kind": "peer", "from": "s2", "handback": False}),
+                ], lang=lang)
+                self.assertIn("<summary>%s</summary>" % named, page)
+                self.assertIn("<summary>%s</summary>" % unnamed, page)
+                self.assertNotIn(report, page)
+                self.assertNotIn("Another Claude session sent a message", page)
+                self.assertEqual(speaker_of(page, "NAMED_PEER_MARK"), None)
+                self.assertEqual(speaker_of(page, "UNNAMED_PEER_MARK"), None)
+
+    def test_nested_subagent_names_its_caller(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            main = write_jsonl(tmp, "abcd0000-0000.jsonl", [
+                user_rec("start"),
+                assistant_rec([{"type": "tool_use", "id": "toolu_a", "name": "Agent", "input": {"prompt": "p"}}]),
+            ])
+            outer = Path(tmp) / "abcd0000-0000" / "subagents"
+            outer.mkdir(parents=True)
+            write_jsonl(outer, "agent-a.jsonl", [
+                user_rec("OUTER_PROMPT_MARK"),
+                assistant_rec([{"type": "tool_use", "id": "toolu_b", "name": "Agent", "input": {"prompt": "q"}}],
+                              msg_id="a1"),
+            ])
+            (outer / "agent-a.meta.json").write_text('{"toolUseId": "toolu_a", "agentType": "Plan"}', encoding="utf-8")
+            inner = outer / "agent-a" / "subagents"
+            inner.mkdir(parents=True)
+            write_jsonl(inner, "agent-b.jsonl", [user_rec("INNER_PROMPT_MARK"),
+                                                 assistant_rec([{"type": "text", "text": "INNER_REPLY_MARK"}], msg_id="b1")])
+            (inner / "agent-b.meta.json").write_text('{"toolUseId": "toolu_b", "agentType": "Explore"}', encoding="utf-8")
+            i18n.set_lang("ja")
+            builder = transcript.Builder(main)
+            page, _ = render.render_page(builder, builder.build())
+        self.assertEqual(speaker_of(page, "OUTER_PROMPT_MARK"), "Claude からの依頼")
+        self.assertEqual(speaker_of(page, "INNER_PROMPT_MARK"), "サブエージェント（Plan） からの依頼")
+        self.assertEqual(speaker_of(page, "INNER_REPLY_MARK"), "サブエージェント（Explore）")
 
 
 class LanguageDetectionTest(unittest.TestCase):
@@ -516,7 +650,7 @@ class RobustnessTest(ResetLangMixin, unittest.TestCase):
         i18n.set_lang("en")
         broken = {"kind": "assistant", "ts": None, "parts": [{"type": "unknown"}], "models": None,
                   "efforts": [], "usage": None, "sub_usage": None}
-        html_out = render.render_item(broken, 0)
+        html_out = render.render_item(broken, 0, render.main_voices())
         self.assertIn("could not be displayed", html_out)
 
     def test_short_session_ids_are_rejected(self):
