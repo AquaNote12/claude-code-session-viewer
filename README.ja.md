@@ -8,7 +8,7 @@ Claude Code のセッション履歴を、メッセージアプリ風の吹き�
 
 ![生成したページ: 目次、モデル・effort・トークン数つきの吹き出し、開いた Edit ツールの呼び出し](docs/images/ja-desktop.png)
 
-<p align="center"><img src="docs/images/ja-phone-dark.png" alt="同じページをスマホ幅・ダークモードで表示したところ" width="320"></p>
+<p align="center"><img src="docs/images/ja-phone-dark.png" alt="同じページをスマホ幅・ダークモードで表示し、サブエージェントのやり取りを開いたところ" width="320"></p>
 
 画像は架空のデモセッションから作ったもの（`docs/make_screenshots.py` で生成）。
 

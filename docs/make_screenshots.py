@@ -163,20 +163,27 @@ def chrome_screenshot(url, png, width, height):
                        check=True, capture_output=True, timeout=120)
 
 
-def showcase(html, lang, dark=False):
-    """Expand the first Claude bubble and open the Edit card, so the screenshot shows tool calls."""
+def showcase(html, lang):
+    """Expand the first Claude bubble and open the Edit card, so the desktop shot shows tool calls."""
     i18n.set_lang(lang)
     html = html.replace("msg assistant long collapsed", "msg assistant long", 1)
     html = html.replace('aria-expanded="false">%s<' % i18n.t("show_full"),
                         'aria-expanded="true">%s<' % i18n.t("collapse"), 1)
-    html = html.replace('<details class="tool"><summary><span class="tool-name">Edit',
+    return html.replace('<details class="tool"><summary><span class="tool-name">Edit',
                         '<details class="tool" open><summary><span class="tool-name">Edit', 1)
-    if dark:
-        html = html.replace('<html lang="%s">' % lang, '<html lang="%s" data-theme="dark">' % lang, 1)
-        # The phone shot starts at the conversation: the session facts (shown in the desktop shot) are hidden.
-        # (Scrolling to an anchor is unreliable in headless screenshots.)
-        html = html.replace("</head>", "<style>.facts { display: none; }</style></head>", 1)
-    return html
+
+
+def subagent_showcase(html, lang):
+    """Dark mode, starting at the second question, with the Agent call and its subagent conversation open.
+
+    Scrolling to an anchor is unreliable in headless screenshots, so the session facts and the first two
+    messages are hidden instead.
+    """
+    html = html.replace('<html lang="%s">' % lang, '<html lang="%s" data-theme="dark">' % lang, 1)
+    html = html.replace("</head>", "<style>.facts, #m0, #m1 { display: none; }</style></head>", 1)
+    html = html.replace('<details class="tool"><summary><span class="tool-name">Agent',
+                        '<details class="tool" open><summary><span class="tool-name">Agent', 1)
+    return html.replace('<details class="fold subagent">', '<details class="fold subagent" open>', 1)
 
 
 def main():
@@ -203,7 +210,7 @@ def main():
 
             # A 500px window (the narrowest headless Chrome allows) already gets the phone layout (<= 860px).
             phone = tmp / lang / "phone.html"
-            phone.write_text(showcase(html, lang, dark=True), encoding="utf-8")
+            phone.write_text(subagent_showcase(html, lang), encoding="utf-8")
             png = OUT_DIR / ("%s-phone-dark.png" % lang)
             chrome_screenshot(phone.as_uri(), png, 500, 1000)
             print("wrote", OUT_DIR / ("%s-desktop.png" % lang), "and", png)
