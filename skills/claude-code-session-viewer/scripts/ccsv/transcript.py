@@ -67,7 +67,7 @@ def peek_session(path):
     try:
         with open(path, encoding="utf-8", errors="replace") as f:
             for line in f:
-                if '"custom-title"' not in line and '"ai-title"' not in line and (first and cwd):
+                if first and cwd and '"custom-title"' not in line and '"ai-title"' not in line:
                     continue
                 try:
                     d = json.loads(line)
@@ -159,6 +159,10 @@ def tag_value(text, tag):
     return text[start:end].strip() if end >= 0 else ""
 
 
+def command_output(text):
+    return tag_value(text, "local-command-stdout") or tag_value(text, "local-command-stderr")
+
+
 SAFE_IMAGE_TYPES = ("image/png", "image/jpeg", "image/gif", "image/webp")
 BASE64_RE = re.compile(r"[A-Za-z0-9+/=\s]+")
 HTTP_URL_RE = re.compile(r"https?://", re.I)
@@ -240,15 +244,12 @@ class Builder:
         self.items = []
         self.tools = {}           # tool_use_id -> part
         self.current = None       # Claude bubble being assembled
-        self.mode_state = {}
+        self.in_mode = {}
         self.seen_tasks = set()
-        self.include_subagents = include_subagents
         self.depth = depth
         self.subagents = self._index_subagents() if include_subagents and depth < SUBAGENT_MAX_DEPTH else {}
         self.meta = {"title": None, "custom_title": None, "cwd": None, "branch": None, "version": None,
                      "session_id": self.path.stem, "start": None, "end": None, "models": [], "prs": []}
-        # Token usage. One response is split across several records that carry the same usage,
-        # so each message.id is counted once.
         self.seen_usage_ids = set()
         self.usage = new_usage()          # this thread only
         self.sub_usage = new_usage()      # subagents below this thread (including nested ones)
@@ -257,10 +258,22 @@ class Builder:
     def total_usage(self):
         return add_usage(add_usage(new_usage(), self.usage), self.sub_usage)
 
-    def _count_usage(self, model, usage, bubble):
+    def _count_usage(self, msg, model, bubble):
+        """One response is split across several records that carry the same usage, so each message.id is
+        counted once."""
+        msg_id = msg.get("id")
+        if not isinstance(msg.get("usage"), dict) or msg_id in self.seen_usage_ids:
+            return
+        if msg_id:
+            self.seen_usage_ids.add(msg_id)
+        usage = usage_from_api(msg["usage"])
         add_usage(self.usage, usage)
         add_usage(bubble["usage"], usage)
         add_usage(self.usage_by_model.setdefault(model or t("unknown_model"), new_usage()), usage)
+
+    def _tool_part(self, result_block):
+        tool_use_id = result_block.get("tool_use_id")
+        return self.tools.get(tool_use_id) if isinstance(tool_use_id, str) else None
 
     # --- subagents ------------------------------------------------------------
     def _index_subagents(self):
@@ -280,7 +293,7 @@ class Builder:
 
     def _attach_subagent(self, part, bubble):
         jsonl, _ = part["subagent"]
-        sub = Builder(jsonl, include_subagents=True, depth=self.depth + 1)
+        sub = Builder(jsonl, depth=self.depth + 1)
         part["sub_items"] = sub.build()
         total = sub.total_usage()
         part["sub_usage"] = total
@@ -309,6 +322,9 @@ class Builder:
     def add_event(self, ts, label, body=None, fold=True):
         """A small event shown inside a Claude bubble (e.g. a skill being loaded)."""
         self.assistant(ts)["parts"].append({"type": "event", "label": label, "body": body, "fold": fold})
+
+    def _add_command_output(self, ts, out):
+        self.add_system(ts, t("command_output"), pre(out), body_is_html=True, level="command", fold=len(out) > 400)
 
     def add_user(self, ts, text, notes, attachments, tag=None):
         self.close_assistant()
@@ -371,8 +387,7 @@ class Builder:
         # Tool results
         results = [b for b in blocks if isinstance(b, dict) and b.get("type") == "tool_result"]
         for b in results:
-            tool_use_id = b.get("tool_use_id")
-            part = self.tools.get(tool_use_id) if isinstance(tool_use_id, str) else None
+            part = self._tool_part(b)
             if part is not None:
                 part["result"] = b.get("content")
                 part["is_error"] = bool(b.get("is_error"))
@@ -389,17 +404,17 @@ class Builder:
                 self.add_event(ts, t("skill_loaded", name=name), md_to_html(joined))
             return  # other meta records (image path notes, local command caveats, ...) are not shown
 
-        if not joined and not any(isinstance(b, dict) and b.get("type") in ("image", "document") for b in blocks):
+        media = [b for b in blocks if isinstance(b, dict) and b.get("type") in ("image", "document")]
+        if not joined and not media:
             return
         if joined.startswith("<command-name>") or joined.startswith("<command-message>"):
             command = ("%s %s" % (tag_value(joined, "command-name"), tag_value(joined, "command-args"))).strip()
             self.add_system(ts, t("command_run", command=command), level="command")
             return
         if joined.startswith("<local-command-stdout>") or joined.startswith("<local-command-stderr>"):
-            out = tag_value(joined, "local-command-stdout") or tag_value(joined, "local-command-stderr")
+            out = command_output(joined)
             if out:
-                self.add_system(ts, t("command_output"), pre(out), body_is_html=True, level="command",
-                                fold=len(out) > 400)
+                self._add_command_output(ts, out)
             return
         if joined.startswith("<task-notification>"):
             self._task_notification(joined, ts)
@@ -409,14 +424,8 @@ class Builder:
             return
 
         text, notes = clean_prompt_text(joined)
-        attachments = []
-        for b in blocks:
-            if not isinstance(b, dict):
-                continue
-            if b.get("type") == "image":
-                attachments.append(("image", image_src(b)))
-            elif b.get("type") == "document":
-                attachments.append(("document", b.get("title") or t("document")))
+        attachments = [("image", image_src(b)) if b["type"] == "image"
+                       else ("document", b.get("title") or t("document")) for b in media]
         if not text and not attachments:
             # A message that only carries IDE context is kept as a note.
             for label, body, _ in notes:
@@ -454,11 +463,7 @@ class Builder:
         effort = rec.get("effort") or rec.get("perTurnEffort")
         if effort and effort not in bubble["efforts"]:
             bubble["efforts"].append(effort)
-        msg_id = msg.get("id")
-        if isinstance(msg.get("usage"), dict) and msg_id not in self.seen_usage_ids:
-            if msg_id:
-                self.seen_usage_ids.add(msg_id)
-            self._count_usage(model, usage_from_api(msg["usage"]), bubble)
+        self._count_usage(msg, model, bubble)
         for b in msg.get("content") or []:
             if not isinstance(b, dict):
                 continue
@@ -483,7 +488,7 @@ class Builder:
                     self.tools[tool_id] = part
                 bubble["parts"].append(part)
             elif isinstance(bt, str) and bt.endswith("_tool_result"):
-                part = self.tools.get(b.get("tool_use_id")) if isinstance(b.get("tool_use_id"), str) else None
+                part = self._tool_part(b)
                 if part is not None:
                     part["result"] = b.get("content")
 
@@ -508,13 +513,10 @@ class Builder:
         elif at == "file":
             self.add_system(ts, t("file_attached", file=a.get("displayPath") or a.get("filename", "")), level="note")
         elif at in ("plan_mode", "auto_mode"):
-            if not self.mode_state.get(at):
-                self.mode_state[at] = True
+            if self._switch_mode(at, True):
                 self.add_system(ts, t(at + "_enter"), level="mode")
         elif at in ("plan_mode_exit", "auto_mode_exit"):
-            key = at[: -len("_exit")]
-            if self.mode_state.get(key, True):
-                self.mode_state[key] = False
+            if self._switch_mode(at[: -len("_exit")], False):
                 body = t("plan_file", path=a["planFilePath"]) if a.get("planFilePath") else None
                 self.add_system(ts, t(at), pre(body) if body else None, body_is_html=True, level="mode", fold=True)
         elif at in ("hook_success", "hook_error", "hook_blocking_error"):
@@ -526,6 +528,12 @@ class Builder:
                                pre(body) if body else None)
         # Everything else (remaining-token notes, tool list deltas, environment info, ...) means little
         # to a human reader and is not shown.
+
+    def _switch_mode(self, mode, entered):
+        if self.in_mode.get(mode) == entered:
+            return False
+        self.in_mode[mode] = entered
+        return True
 
     # --- system records -------------------------------------------------------
     def _on_system(self, rec, ts):
@@ -543,8 +551,6 @@ class Builder:
                 label = t("compacted")
             self.add_system(ts, label, level="compact")
         elif st == "local_command":
-            out = tag_value(content, "local-command-stdout") or tag_value(content, "local-command-stderr") or content
-            self.add_system(ts, t("command_output"), pre(out), body_is_html=True, level="command",
-                            fold=len(out) > 400)
+            self._add_command_output(ts, command_output(content) or content)
         elif st in ("informational", "api_error", "error", "warning") and content:
             self.add_system(ts, ANSI_RE.sub("", content), level="warn" if st != "informational" else "info")
