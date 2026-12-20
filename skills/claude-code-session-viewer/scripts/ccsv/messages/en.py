@@ -81,6 +81,9 @@ MESSAGES = {
     "sent_while_working": "Sent while Claude was working",  # badge on a queued user message
     "subagent_report": "Report from subagent ({type})",  # {type}: agent type, e.g. "Explore"
     "not_from_user": "Message not typed by the user ({kind})",  # {kind}: sender kind from the transcript
+    "peer_message": "Message from another agent",
+    "peer_message_from": "Message from another agent ({name})",  # {name}: the sender's name
+    "sent_by_app": "Sent by the app, not typed by the user",
     "user_edited_file": "File edited by the user: {file}",
     "file_attached": "Attached file: {file}",
     "plan_mode_enter": "Entered plan mode",

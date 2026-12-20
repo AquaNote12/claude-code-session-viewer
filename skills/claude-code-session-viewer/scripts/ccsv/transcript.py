@@ -164,13 +164,16 @@ def command_output(text):
     return tag_value(text, "local-command-stdout") or tag_value(text, "local-command-stderr")
 
 
-def origin_kind(origin, text):
+def origin_kind(fields, text):
     """Claude Code omits the origin on some records (older transcripts, and a subagent's opening prompt); those
-    count as the human's, except task notifications."""
+    count as the human's, except task notifications. Text the desktop app sends for the user (its "Create PR"
+    button) has a human origin and textNotTyped."""
+    origin = fields.get("origin")
     kind = origin.get("kind") if isinstance(origin, dict) else None
-    if isinstance(kind, str) and kind:
-        return kind
-    return "task-notification" if text.lstrip().startswith("<task-notification>") else "human"
+    if not isinstance(kind, str) or not kind:
+        queued = fields.get("commandMode") == "task-notification"
+        kind = "task-notification" if queued or text.lstrip().startswith("<task-notification>") else "human"
+    return "not-typed" if kind == "human" and fields.get("textNotTyped") else kind
 
 
 COORDINATOR_PREAMBLE = "The coordinator sent a message while you were working:\n"
@@ -421,7 +424,7 @@ class Builder:
         texts = [b.get("text", "") for b in blocks if isinstance(b, dict) and b.get("type") == "text"]
         joined = "\n".join(texts).strip()
 
-        if self._add_by_sender(rec.get("origin"), joined, rec.get("isMeta"), ts):
+        if self._add_by_sender(rec, joined, ts):
             return
         if rec.get("isMeta"):
             if joined.startswith("Base directory for this skill"):
@@ -456,21 +459,29 @@ class Builder:
             return
         self.add_user(ts, text, notes, attachments)
 
-    def _add_by_sender(self, origin, text, is_meta, ts):
-        kind = origin_kind(origin, text)
+    def _add_by_sender(self, fields, text, ts):
+        kind = origin_kind(fields, text)
         if kind == "human":
             return False
-        if kind == "task-notification":
-            self._task_notification(text, ts)
-        elif kind == "peer":
-            self.add_system(ts, t("subagent_report", type=origin.get("name") or "agent"),
-                            md_to_html(peer_message(origin, text)), body_is_html=True, level="task", fold=True)
+        if kind == "peer":
+            origin = fields["origin"]
+            name = origin.get("name")
+            if origin.get("handback"):
+                label = t("subagent_report", type=name or "agent")
+            else:
+                label = t("peer_message_from", name=name) if name else t("peer_message")
+            self.add_system(ts, label, md_to_html(peer_message(origin, text)), body_is_html=True,
+                            level="task", fold=True)
         elif kind == "coordinator" and self.depth:
             text, notes = clean_prompt_text(text.removeprefix(COORDINATOR_PREAMBLE))
             self.add_user(ts, text, notes, [], tag=t("sent_while_working"))
-        elif not is_meta:
-            self.add_system(ts, t("not_from_user", kind=kind), md_to_html(text), body_is_html=True,
-                            level="note", fold=True)
+        elif fields.get("isMeta"):
+            pass
+        elif kind == "task-notification":
+            self._task_notification(text, ts)
+        else:
+            label = t("sent_by_app") if kind == "not-typed" else t("not_from_user", kind=kind)
+            self.add_system(ts, label, md_to_html(text), body_is_html=True, level="note", fold=True)
         return True
 
     def _task_notification(self, text, ts):
@@ -542,10 +553,7 @@ class Builder:
                 text = "\n".join(b.get("text", "") for b in prompt if isinstance(b, dict))
             else:
                 text = prompt or ""
-            origin = a.get("origin")
-            if origin is None and a.get("commandMode") == "task-notification":
-                origin = {"kind": "task-notification"}
-            if self._add_by_sender(origin, text, a.get("isMeta"), ts) or a.get("isMeta"):
+            if self._add_by_sender(a, text, ts) or a.get("isMeta"):
                 return
             text, notes = clean_prompt_text(text)
             if text:
