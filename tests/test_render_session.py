@@ -228,7 +228,7 @@ class SpeakerTest(ResetLangMixin, unittest.TestCase):
             user_rec("start", origin={"kind": "human"}),
             user_rec("Another Claude session sent a message:\n<agent-message from=\"a1\">\n[Subagent hand-back] "
                      "The report follows:\n  WRAPPED_REPORT_MARK\n</agent-message>", isMeta=True,
-                     origin={"kind": "peer", "name": "web-fetch"}),
+                     origin={"kind": "peer", "name": "web-fetch", "handback": True}),
             user_rec("MYSTERY_MARK", origin={"kind": "mystery"}),
             user_rec("HIDDEN_MARK", isMeta=True, origin={"kind": "mystery"}),
         ])
@@ -238,6 +238,58 @@ class SpeakerTest(ResetLangMixin, unittest.TestCase):
         self.assertIn("Message not typed by the user (mystery)", page)
         self.assertEqual(speaker_of(page, "MYSTERY_MARK"), None)
         self.assertNotIn("HIDDEN_MARK", page)
+
+    def test_meta_task_notification_is_hidden(self):
+        page, _ = render_records([
+            user_rec("start", origin={"kind": "human"}),
+            user_rec("<task-notification>\n<task-id>b1</task-id>\n<note>COPY_NOTE_MARK</note>\n</task-notification>",
+                     isMeta=True, origin={"kind": "task-notification"}),
+            user_rec("<task-notification>\n<task-id>b2</task-id>\n<status>completed</status>\n"
+                     "<summary>SHOWN_SUMMARY_MARK</summary>\n</task-notification>",
+                     origin={"kind": "task-notification"}),
+        ])
+        self.assertNotIn("COPY_NOTE_MARK", page)
+        self.assertEqual(page.count('<div class="sys lv-task"'), 1)
+        self.assertIn("SHOWN_SUMMARY_MARK", page)
+
+    def test_text_the_app_sent_is_not_the_users(self):
+        for lang, label in (("en", "Sent by the app, not typed by the user"),
+                            ("ja", "アプリが送信したメッセージ（入力されたものではない）")):
+            with self.subTest(lang=lang):
+                page, _ = render_records([
+                    user_rec("TYPED_MARK", origin={"kind": "human"}),
+                    user_rec("<create-pr-command>\n## Overview\n\nAPP_SENT_MARK\n</create-pr-command>",
+                             origin={"kind": "human"}, textNotTyped=True, hostSaysNotTyped=True,
+                             mayNotBeTyped=True),
+                ], lang=lang)
+                self.assertEqual(speaker_of(page, "APP_SENT_MARK"), None)
+                self.assertIn(label, page)
+                self.assertRegex(page, r"<h\d>Overview</h\d>")
+                self.assertEqual(page.count('<li class="toc-user">'), 1)
+                self.assertNotEqual(speaker_of(page, "TYPED_MARK"), None)
+
+    def test_peer_message_that_is_not_a_hand_back(self):
+        for lang, named, unnamed, report in (
+                ("en", "Message from another agent (other-session)", "Message from another agent",
+                 "Report from subagent (other-session)"),
+                ("ja", "別のエージェント（other-session）からのメッセージ", "別のエージェントからのメッセージ",
+                 "サブエージェント（other-session）の報告")):
+            with self.subTest(lang=lang):
+                page, _ = render_records([
+                    user_rec("start", origin={"kind": "human"}),
+                    user_rec("Another Claude session sent a message:\n<agent-message from=\"s1\">\n"
+                             "NAMED_PEER_MARK\n</agent-message>", isMeta=True,
+                             origin={"kind": "peer", "from": "s1", "name": "other-session"}),
+                    user_rec("Another Claude session sent a message:\n<agent-message from=\"s2\">\n"
+                             "UNNAMED_PEER_MARK\n</agent-message>", isMeta=True,
+                             origin={"kind": "peer", "from": "s2", "handback": False}),
+                ], lang=lang)
+                self.assertIn("<summary>%s</summary>" % named, page)
+                self.assertIn("<summary>%s</summary>" % unnamed, page)
+                self.assertNotIn(report, page)
+                self.assertNotIn("Another Claude session sent a message", page)
+                self.assertEqual(speaker_of(page, "NAMED_PEER_MARK"), None)
+                self.assertEqual(speaker_of(page, "UNNAMED_PEER_MARK"), None)
 
     def test_nested_subagent_names_its_caller(self):
         with tempfile.TemporaryDirectory() as tmp:
